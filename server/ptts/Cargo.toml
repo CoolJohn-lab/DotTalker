@@ -1,0 +1,68 @@
+[package]
+name = "ptts"
+version.workspace = true
+edition = "2024"
+autoexamples = false
+autobins = false
+description.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true, optional = true }
+clap = { workspace = true, optional = true }
+hf-hub = { workspace = true, optional = true }
+tracing-chrome = { workspace = true, optional = true }
+xn = { workspace = true }
+ebur128 = { workspace = true }
+rand = { workspace = true, features = ["std_rng"] }
+rand_distr = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, optional = true }
+rubato = { workspace = true, optional = true }
+symphonia = { workspace = true, optional = true }
+tokenizers = { workspace = true, optional = true }
+thiserror = { workspace = true }
+half = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true, optional = true }
+
+[dev-dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+half = { workspace = true }
+tracing-subscriber = { workspace = true }
+safetensors = { workspace = true }
+sha2 = { workspace = true }
+
+# docs.rs builds with default features unless told otherwise, which would render the crate
+# without `tok` or `audio` and with no implementation of the `Tokenizer` trait in sight. Not
+# `all-features`: that turns on `cuda`, whose build script needs `nvcc`. The `docs` CI job
+# builds this same set, so a docs.rs failure shows up on the PR instead of after publishing.
+[package.metadata.docs.rs]
+features = ["hf", "audio", "hub"]
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = []
+# Downloads `hf://` checkpoints from the Hugging Face Hub in `Checkpoint::locate`.
+hub = ["dep:hf-hub"]
+cuda = ["xn/cuda", "dep:half"]
+vulkan = ["xn/vulkan"]
+metal = ["xn/metal", "dep:half"]
+webgpu = ["xn/webgpu"]
+accelerate = ["xn/accelerate"]
+# Arm KleidiAI's SME2 kernels for the `q8_0` linears, on CPUs with SME2. A no-op elsewhere.
+kai = ["xn/kai"]
+# Hugging Face `tokenizers` support in `ptts::tok`.
+hf = ["dep:tokenizers"]
+# Decoding and resampling audio files (`ptts::audio`), for voice cloning.
+audio = ["resample", "dep:symphonia"]
+# Resampling alone (`ptts::audio::Resampler`), for speech to text where no file is read.
+resample = ["dep:rubato"]
+

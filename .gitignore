@@ -1,0 +1,8 @@
+target/
+*.gguf
+*.safetensors
+*.wav
+model/
+# Testing and debugging tooling and campaign notes stay local: the repository holds the product.
+tools/
+docs/

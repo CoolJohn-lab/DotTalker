@@ -1,0 +1,95 @@
+# DotTalker CI on JJ-Desktop's GitLab runner. ci:lint is the runner's own job: it formats and fixes
+# what .ci-lint-paths lists, pushes the fix, and fails on what remains. The other jobs consume its verdict.
+# The Dot is 32-bit ARM, so dot:* cross-build with zig and run the NEON tests under qemu.
+stages: [verify]
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "pipeline"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+default:
+  interruptible: true
+
+.rust:
+  rules:
+    - when: on_success
+  needs:
+    - job: ci:lint
+      artifacts: true
+  stage: verify
+  image:
+    name: localhost/homelab-ci/rust199:14a4b338c26b4e571ee06393
+    pull_policy: never
+
+# The dot:* jobs cross-build with zig; every server build needs cmake (opus).
+.packages:
+  extends: .rust
+  before_script:
+    - apt-get update -qq >/dev/null
+    - DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends curl xz-utils cmake make g++ >/dev/null
+
+.zig:
+  extends: .packages
+  before_script:
+    - !reference [.packages, before_script]
+    - mkdir -p "$HOME/tools"
+    - curl -fsSL -o /tmp/zig.tar.xz https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
+    - tar -xJf /tmp/zig.tar.xz -C "$HOME/tools" && export PATH="$HOME/tools/zig-x86_64-linux-0.17.1:$PATH"
+
+host:test:
+  extends: .packages
+  script:
+    - cd server
+    - RUSTFLAGS="-D warnings" cargo check --locked --all-targets -p ptts-openai-server
+    - cargo test --release --locked -p ptts-openai-server -p ptts
+    - cd ../xn && cargo test --release --locked
+
+# The binary that goes on the Dot (see README, Build and install).
+dot:build:
+  extends: .zig
+  script:
+    - rustup target add armv7-unknown-linux-musleabihf >/dev/null
+    - build/build.sh
+    - mkdir -p out
+    - cp "${CARGO_TARGET_DIR:-server/target}/armv7-unknown-linux-musleabihf/release/ptts-openai-server" out/
+  artifacts:
+    paths: [out/ptts-openai-server]
+    expire_in: 1 week
+
+# The skipped simd_math tests need denormals, which ARMv7 NEON flushes to zero on any build.
+dot:neon-test:
+  extends: .zig
+  script:
+    - DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends qemu-user-static >/dev/null
+    - rustup target add armv7-unknown-linux-musleabihf >/dev/null
+    - export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUNNER=qemu-arm-static
+    - >-
+      build/build.sh xn-test --
+      --skip simd_math::tests::accuracy_against_libm
+      --skip simd_math::tests::edge_values
+      --skip simd_math::tests::sigmoid_matches_the_scalar_reference
+      --skip simd_math::tests::silu_matches_the_scalar_reference
+      --skip simd_math::tests::softmax_rows
+
+# One runner-owned verdict; the jobs above consume its verified source patch.
+# The lint image has no cmake or zig, so the server package is formatted there but compiled (with
+# warnings as errors) in host:test.
+ci:lint:
+  variables:
+    CI_LINT_RUST_PACKAGES: ptts xn
+  rules:
+    - when: on_success
+  stage: .pre
+  interruptible: true
+  image:
+    name: localhost/homelab-ci/lint-verdict:1401261877f97aa427c3713f
+    pull_policy: never
+  before_script: []
+  after_script: []
+  script:
+    - echo "Lint verdict is in the pre-build report."
+  artifacts:
+    when: always
+    paths: [.ci-verdict/]

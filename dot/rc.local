@@ -1,0 +1,3 @@
+#!/bin/sh
+# Run by /etc/techo5/boot.sh at the end of boot. Starts the Phonon TTS server.
+/data/techo5-linux/phonon/run.sh &

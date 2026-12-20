@@ -1,0 +1,14 @@
+#!/bin/bash
+has=0
+out=()
+for a in "$@"; do
+  case "$a" in
+    --target=armv7*|-target=armv7*) out+=(--target=arm-linux-musleabihf); has=1 ;;
+    *) out+=("$a") ;;
+  esac
+done
+if [ "$has" -eq 0 ]; then
+  exec zig c++ -target arm-linux-musleabihf "${out[@]}"
+else
+  exec zig c++ "${out[@]}"
+fi

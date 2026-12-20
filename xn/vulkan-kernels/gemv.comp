@@ -1,0 +1,110 @@
+#version 450
+#include "dtype.glsl"
+// GEMV: the m == 1 case of the batched GEMM (the LLM-decode hot path).
+//   dst[b, 0, j] = sum_l lhs[b, 0, l] * rhs[b, l, j]
+// One workgroup per output column j (per batch b); the workgroup's threads
+// cooperatively reduce over the k dimension in f32. For weight matrices stored
+// row-major with `rhs_rs == 1` (the matmul_t case), each workgroup reads a
+// contiguous weight row, giving coalesced, bandwidth-bound reads.
+//
+// This K-split decomposition (one output per workgroup, many threads over k)
+// keeps a large number of in-flight memory requests, which is what a
+// bandwidth-bound GEMV needs on this APU. Alternatives that compute several
+// columns per workgroup (llama.cpp's mul_mat_vec style) reduce the workgroup
+// count and measured slower here.
+//
+// `rhs` (the dominant, bandwidth-bound stream) is bound a second time as a
+// 4-wide vector view (`rhs4`, binding 3, same underlying buffer) so that when
+// the row is 4-element-aligned we can issue one 64/128-bit load per thread
+// instead of four scalar loads, quartering instruction count without
+// touching the coalescing pattern above. `lhs` stays scalar: it is a single
+// tiny row re-read by every workgroup, so it lives in cache and isn't worth
+// vectorizing. Any k % 4 remainder falls back to the scalar `rhs` binding, and
+// the whole fast path is skipped (falls back to the original scalar loop)
+// whenever the row start isn't 4-aligned (e.g. sliced/viewed tensors).
+// Grid: (n, batch, 1). Push constants match the GEMM kernels.
+layout(local_size_x = 256) in;
+
+#ifdef USE_F16
+#define SCALAR4 f16vec4
+#define LOAD4_0(v) float((v).x)
+#define LOAD4_1(v) float((v).y)
+#define LOAD4_2(v) float((v).z)
+#define LOAD4_3(v) float((v).w)
+#elif defined(USE_BF16)
+#define SCALAR4 u16vec4
+#define LOAD4_0(v) bf16_load((v).x)
+#define LOAD4_1(v) bf16_load((v).y)
+#define LOAD4_2(v) bf16_load((v).z)
+#define LOAD4_3(v) bf16_load((v).w)
+#else
+#define SCALAR4 vec4
+#define LOAD4_0(v) ((v).x)
+#define LOAD4_1(v) ((v).y)
+#define LOAD4_2(v) ((v).z)
+#define LOAD4_3(v) ((v).w)
+#endif
+
+layout(std430, set = 0, binding = 0) buffer D { SCALAR dst[]; };
+layout(std430, set = 0, binding = 1) buffer L { SCALAR lhs[]; };
+layout(std430, set = 0, binding = 2) buffer R { SCALAR rhs[]; };
+layout(std430, set = 0, binding = 3) buffer R4 { SCALAR4 rhs4[]; };
+
+layout(push_constant) uniform PC {
+    uint m;
+    uint n;
+    uint k;
+    uint batch;
+    uint lhs_b_stride;
+    uint rhs_b_stride;
+    uint lhs_cs;
+    uint lhs_rs;
+    uint rhs_cs;
+    uint rhs_rs;
+    uint dst_rs;
+    uint dst_cs;
+    uint lhs_o;
+    uint rhs_o;
+} pc;
+
+shared float sh[256];
+
+void main() {
+    uint j = gl_WorkGroupID.x;
+    uint b = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+
+    uint lbase = pc.lhs_o + b * pc.lhs_b_stride; // row i = 0
+    uint rbase = pc.rhs_o + b * pc.rhs_b_stride + j * pc.rhs_cs;
+
+    float acc = 0.0;
+    if (pc.rhs_rs == 1u && pc.k >= 4u && (rbase & 3u) == 0u) {
+        uint k4 = pc.k >> 2u;
+        uint kbulk = k4 << 2u;
+        uint base4 = rbase >> 2u;
+        for (uint g = tid; g < k4; g += 256u) {
+            SCALAR4 rv = rhs4[base4 + g];
+            uint l = g * 4u;
+            acc += LOAD4_0(rv) * LOAD(lhs[lbase + (l + 0u) * pc.lhs_cs]);
+            acc += LOAD4_1(rv) * LOAD(lhs[lbase + (l + 1u) * pc.lhs_cs]);
+            acc += LOAD4_2(rv) * LOAD(lhs[lbase + (l + 2u) * pc.lhs_cs]);
+            acc += LOAD4_3(rv) * LOAD(lhs[lbase + (l + 3u) * pc.lhs_cs]);
+        }
+        for (uint l = kbulk + tid; l < pc.k; l += 256u) {
+            acc += LOAD(lhs[lbase + l * pc.lhs_cs]) * LOAD(rhs[rbase + l]);
+        }
+    } else {
+        for (uint l = tid; l < pc.k; l += 256u) {
+            acc += LOAD(lhs[lbase + l * pc.lhs_cs]) * LOAD(rhs[rbase + l * pc.rhs_rs]);
+        }
+    }
+    sh[tid] = acc;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) sh[tid] += sh[tid + s];
+        barrier();
+    }
+    if (tid == 0u) {
+        dst[b * pc.n + j * pc.dst_cs] = STORE(sh[0]);
+    }
+}

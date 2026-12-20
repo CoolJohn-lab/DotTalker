@@ -1,0 +1,11 @@
+# What the runner formats, fixes and lints. xn/third_party is skipped.
+.ci-lint-paths
+.gitlab-ci.yml
+build
+dot
+# Listed one by one: server/ptts holds licence symlinks, which the prose checker refuses.
+server/ptts/Cargo.toml
+server/ptts/src
+server/ptts/tests
+server/ptts-openai-server
+xn
